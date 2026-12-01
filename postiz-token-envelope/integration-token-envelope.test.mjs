@@ -194,3 +194,71 @@ test('migratorul CAS refuză concurența și nu suprascrie valoarea apărută î
   assert.equal(databaseRow.token, 'concurrent-token');
   assert.equal(databaseRow.refreshToken, 'old-refresh');
 });
+
+test('citirile imbricate (Post include integration) primesc tokenul decriptat, nu ciphertext', async () => {
+  const envelope = createIntegrationTokenEnvelope({ env: env(), randomBytesImpl: () => Buffer.alloc(12, 4) });
+  const integration = {
+    id: 'integration-1',
+    providerIdentifier: 'facebook',
+    token: envelope.encrypt('integration-1', 'token', 'nested-access'),
+    refreshToken: envelope.encrypt('integration-1', 'refreshToken', 'nested-refresh'),
+  };
+  const createdAt = new Date(0);
+  // exact shape of posts.repository getPost: post.findUnique({ include: { integration: true, childrenPost: true } })
+  const post = await envelope.middleware(
+    { model: 'Post', action: 'findUnique', args: { where: { id: 'post-1' }, include: { integration: true } } },
+    async () => ({ id: 'post-1', createdAt, integration, childrenPost: [] }),
+  );
+  assert.equal(post.integration.token, 'nested-access');
+  assert.equal(post.integration.refreshToken, 'nested-refresh');
+  assert.equal(post.createdAt, createdAt);
+  // list + two levels deep (organization -> Integration[]) and inside a parent Integration result
+  const posts = await envelope.middleware({ model: 'Post', action: 'findMany', args: {} }, async () => [{ id: 'p', integration }]);
+  assert.equal(posts[0].integration.token, 'nested-access');
+  const org = await envelope.middleware({ model: 'Organization', action: 'findFirst', args: {} }, async () => ({ id: 'o', Integration: [integration], users: [{ user: { id: 'u' } }] }));
+  assert.equal(org.Integration[0].refreshToken, 'nested-refresh');
+  const parent = await envelope.middleware({ model: 'Integration', action: 'findFirst', args: {} }, async () => ({ ...integration, customer: { id: 'c', integrations: [integration] } }));
+  assert.equal(parent.token, 'nested-access');
+  assert.equal(parent.customer.integrations[0].token, 'nested-access');
+  // no ciphertext anywhere in the serialized results
+  assert.equal(JSON.stringify([post, posts, org, parent]).includes(PREFIX), false);
+});
+
+test('ciphertext imbricat fără id e refuzat fail-closed; plaintextul altor modele și raw rămân neatinse', async () => {
+  const envelope = createIntegrationTokenEnvelope({ env: env(), randomBytesImpl: () => Buffer.alloc(12, 5) });
+  const token = envelope.encrypt('integration-1', 'token', 'x');
+  await assert.rejects(
+    envelope.middleware({ model: 'Post', action: 'findFirst', args: {} }, async () => ({ id: 'p', integration: { token } })),
+    /integration_token_nested_id_missing/,
+  );
+  // AAD: ciphertext moved under another id does not decrypt
+  await assert.rejects(
+    envelope.middleware({ model: 'Post', action: 'findFirst', args: {} }, async () => ({ id: 'p', integration: { id: 'integration-2', token } })),
+    /integration_token_decryption_failed/,
+  );
+  const github = { id: 'p', github: { id: 'g', token: 'github-plain' } };
+  assert.equal(await envelope.middleware({ model: 'Post', action: 'findFirst', args: {} }, async () => github), github);
+  const raw = [{ id: 'integration-1', token }];
+  assert.equal(await envelope.middleware({ action: 'queryRaw', args: {} }, async () => raw), raw);
+});
+
+test('rollback --down decriptează înapoi exact valoarea originală, lasă plaintextul și refuză cheia lipsă', async () => {
+  const { planIntegrationTokenRowDown } = require('./migration-plan.js');
+  const envelope = createIntegrationTokenEnvelope({ env: env(), randomBytesImpl: () => Buffer.alloc(12, 9) });
+  const original = { id: 'integration-1', token: 'orig-access', refreshToken: 'orig-refresh' };
+  const up = planIntegrationTokenRow(original, envelope);
+  const encrypted = { id: 'integration-1', ...up.data };
+  const down = planIntegrationTokenRowDown(encrypted, envelope);
+  assert.equal(down.changes, 2);
+  assert.deepEqual(down.data, { token: 'orig-access', refreshToken: 'orig-refresh' });
+  const mixed = planIntegrationTokenRowDown({ id: 'integration-1', token: encrypted.token, refreshToken: 'already-plain' }, envelope);
+  assert.deepEqual(mixed.data, { token: 'orig-access', refreshToken: 'already-plain' });
+  assert.equal(planIntegrationTokenRowDown(original, envelope).changes, 0);
+  const otherKeyOnly = createIntegrationTokenEnvelope({ env: env('k1', { k1: key(1) }, 'allow-read') });
+  assert.throws(() => planIntegrationTokenRowDown(encrypted, otherKeyOnly), /integration_token_key_unavailable/);
+  let writes = 0;
+  const prisma = { integration: { updateMany: async ({ where }) => { writes += 1; return { count: where.token === encrypted.token ? 1 : 0 }; } } };
+  assert.equal(await applyMigrationPlanCas(prisma, encrypted, down), true);
+  await assert.rejects(applyMigrationPlanCas(prisma, { ...encrypted, token: 'changed-meanwhile' }, down), /integration_token_migration_conflict/);
+  assert.equal(writes, 2);
+});
