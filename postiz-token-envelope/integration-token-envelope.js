@@ -152,6 +152,40 @@ function createIntegrationTokenEnvelope({ env = process.env, randomBytesImpl = r
     return output;
   }
 
+  // Nested reads (post.findUnique({ include: { integration: true } }), organization -> Integration[], ...)
+  // reach the middleware as the PARENT model, so the root-only transform never sees them. Any nested
+  // plain record carrying a field `token`/`refreshToken` whose value is one of our envelopes is decrypted
+  // with that record's own id; AAD binds the ciphertext to Integration.<id>.<field>, so a foreign record
+  // cannot decrypt by accident. A nested envelope without `id` fails closed instead of leaking ciphertext.
+  function decryptNestedEnvelopes(value, depth = 0) {
+    if (depth > 64) throw safeError('integration_token_nested_depth_exceeded');
+    if (Array.isArray(value)) {
+      let changed = false;
+      const output = value.map((item) => {
+        const next = decryptNestedEnvelopes(item, depth + 1);
+        if (next !== item) changed = true;
+        return next;
+      });
+      return changed ? output : value;
+    }
+    if (!isPlainRecord(value)) return value;
+    let output = value;
+    for (const [key, child] of Object.entries(value)) {
+      let next = child;
+      if (FIELD_NAMES.has(key) && typeof child === 'string' && child.startsWith(PREFIX)) {
+        if (typeof value.id !== 'string' || value.id.length === 0) throw safeError('integration_token_nested_id_missing');
+        next = decrypt(value.id, key, child);
+      } else if (child && typeof child === 'object') {
+        next = decryptNestedEnvelopes(child, depth + 1);
+      }
+      if (next !== child) {
+        if (output === value) output = { ...value };
+        output[key] = next;
+      }
+    }
+    return output;
+  }
+
   function transformRead(value, action) {
     if (READ_LIST_ACTIONS.has(action)) {
       if (!Array.isArray(value)) return value;
@@ -245,7 +279,9 @@ function createIntegrationTokenEnvelope({ env = process.env, randomBytesImpl = r
   }
 
   async function middleware(params, next) {
-    if (params?.model !== 'Integration') return next(params);
+    // Raw queries ($queryRaw/$executeRaw) carry no model and stay raw by design.
+    if (!params?.model) return next(params);
+    if (params.model !== 'Integration') return decryptNestedEnvelopes(await next(params));
     if (params.action === 'updateManyAndReturn' && hasTokenWrite(params.args?.data)) {
       throw safeError('integration_token_bulk_return_write_unsupported');
     }
@@ -255,10 +291,12 @@ function createIntegrationTokenEnvelope({ env = process.env, randomBytesImpl = r
     const transformed = await transformWriteParams(params, next);
     const { params: readSafeParams, stripId } = addReadId(transformed);
     const result = await next(readSafeParams);
-    return stripInjectedId(transformRead(result, params.action), params.action, stripId);
+    return stripInjectedId(decryptNestedEnvelopes(transformRead(result, params.action)), params.action, stripId);
   }
 
-  return Object.freeze({ encrypt, decrypt, transformWrite, transformRead, middleware, activeKeyId: keyring.activeKeyId });
+  return Object.freeze({
+    encrypt, decrypt, transformWrite, transformRead, decryptNestedEnvelopes, middleware, activeKeyId: keyring.activeKeyId,
+  });
 }
 
 module.exports = { createIntegrationTokenEnvelope, parseKeyring, PREFIX };
