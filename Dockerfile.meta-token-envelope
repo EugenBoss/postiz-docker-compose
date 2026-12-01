@@ -3,6 +3,8 @@ FROM ghcr.io/gitroomhq/postiz-app@sha256:1e376ff2cb781022d528f171719cf174cf693a9
 USER root
 COPY postiz-token-envelope /opt/postiz-token-envelope
 RUN node /opt/postiz-token-envelope/apply-patch.mjs /app
+# Meta scope fix for app «Reels» (was live only in the container writable layer since 2026-11-19).
+RUN node /opt/postiz-token-envelope/apply-meta-scope-fix.mjs /app
 
 # Runtime must supply POSTIZ_INTEGRATION_TOKEN_ACTIVE_KEY and a keyring only through
 # POSTIZ_INTEGRATION_TOKEN_KEYS_FILE. Inline key material is rejected.
